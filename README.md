@@ -1,0 +1,58 @@
+# opencode-commandcode
+
+An [opencode](https://opencode.ai) plugin that adds the [Command Code](https://commandcode.ai) provider to the interface and its authentication to the `/connect` dialog.
+
+> **Disclaimer:** This is an unofficial, community-maintained integration. It is not affiliated with, endorsed by, or supported by Command Code. You need your own Command Code account, API key, and a plan with Provider API access.
+
+## Install
+
+Add the plugin to your `opencode.json`:
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "plugin": ["opencode-commandcode"]
+}
+```
+
+Or drop `src/index.ts` into `.opencode/plugins/` for local development.
+
+Restart opencode, then:
+
+1. Run `/connect` and select **Command Code**.
+2. Choose **Login with Command Code (browser)** (opens your browser and transfers the API key automatically) or **Paste an API key**.
+3. Run `/models` and pick a `commandcode/*` model.
+
+## What the plugin does
+
+- **Registers the provider.** The plugin injects a `commandcode` custom provider into the opencode config (`@ai-sdk/openai-compatible`, base URL `https://api.commandcode.ai/provider/v1`). The model catalog is fetched live from the Provider API at startup; if the endpoint is unreachable, a built-in fallback catalog is used so the provider still appears.
+- **Adds authentication.** The `/connect` dialog gets two methods via the plugin `auth` hook:
+  - **Browser login:** opens `commandcode.ai/studio/auth/cli` and receives the API key through a local callback server (fall back to pasting the key if the transfer fails).
+  - **API key:** the standard key-paste dialog.
+- Command Code API keys (`user_...`) do not expire, so they are stored once and reused.
+
+## Environment variables
+
+| Variable | Purpose |
+| --- | --- |
+| `COMMAND_CODE_API_KEY` / `COMMANDCODE_API_KEY` | API key used as a fallback when no auth is stored via `/connect` |
+| `COMMANDCODE_API_BASE` | Override the provider API base URL (default `https://api.commandcode.ai/provider/v1`) |
+| `COMMANDCODE_MODELS_URL` | Override the model catalog URL (default `<api base>/models`) |
+| `CMD_ZDR=1` / `COMMANDCODE_ZDR=1` | Send the `x-cmd-zdr: 1` zero-data-retention header |
+
+## Scope
+
+Claude models (`claude-*`) are excluded: they are served through Command Code's Anthropic-compatible endpoint, which is outside the OpenAI-compatible scope of this MVP.
+
+## Development
+
+```sh
+npm install
+npm test          # unit + integration tests
+npm run typecheck
+npm run build     # emits dist/index.js + dist/index.d.ts via tsup
+```
+
+## License
+
+MIT
