@@ -3,8 +3,9 @@ import assert from "node:assert/strict"
 
 import {
   commandCodeModelsFromApiResponse,
-  isOpenAiCompatibleModel,
+  isAnthropicModel,
   modelCost,
+  modelSdkNpm,
   toProviderModelMap,
 } from "../src/models.ts"
 
@@ -30,25 +31,30 @@ test("rejects a malformed models response", () => {
   assert.throws(() => commandCodeModelsFromApiResponse({ object: "list", data: [] }))
 })
 
-test("marks claude models as not OpenAI-compatible", () => {
-  assert.equal(isOpenAiCompatibleModel("claude-sonnet-5"), false)
-  assert.equal(isOpenAiCompatibleModel("claude-opus-4-7"), false)
-  assert.equal(isOpenAiCompatibleModel("gpt-5.6-sol"), true)
-  assert.equal(isOpenAiCompatibleModel("deepseek/deepseek-v4-flash"), true)
+test("marks claude models as anthropic-routed", () => {
+  assert.equal(isAnthropicModel("claude-sonnet-5"), true)
+  assert.equal(isAnthropicModel("claude-opus-4-7"), true)
+  assert.equal(isAnthropicModel("gpt-5.6-sol"), false)
+  assert.equal(isAnthropicModel("deepseek/deepseek-v4-flash"), false)
+  assert.equal(modelSdkNpm("claude-sonnet-5"), "@ai-sdk/anthropic")
+  assert.equal(modelSdkNpm("gpt-5.6-sol"), undefined)
 })
 
-test("maps models to opencode provider config, excluding claude", () => {
+test("maps models to opencode provider config, routing claude to the anthropic SDK", () => {
   const map = toProviderModelMap([
     { id: "gpt-5.6-sol", name: "GPT-5.6 Sol", contextLength: 1_050_000 },
     { id: "claude-sonnet-5", name: "Claude Sonnet 5", contextLength: 1_000_000 },
   ])
 
-  assert.deepEqual(Object.keys(map), ["gpt-5.6-sol"])
+  assert.deepEqual(Object.keys(map), ["gpt-5.6-sol", "claude-sonnet-5"])
   assert.deepEqual(map["gpt-5.6-sol"], {
     name: "GPT-5.6 Sol",
     limit: { context: 1_050_000, output: 65_536 },
     cost: { input: 5, output: 30, cache_read: 0.5, cache_write: 6.25 },
   })
+  assert.equal(map["claude-sonnet-5"].provider?.npm, "@ai-sdk/anthropic")
+  assert.equal(map["claude-sonnet-5"].provider?.api, "https://api.commandcode.ai/provider/v1")
+  assert.equal(map["claude-sonnet-5"].reasoning, true)
 })
 
 test("caps the default output limit at the context window", () => {
@@ -58,6 +64,15 @@ test("caps the default output limit at the context window", () => {
 
   assert.equal(map["tiny-model"].limit.context, 2_048)
   assert.equal(map["tiny-model"].limit.output, 2_048)
+})
+
+test("uses a custom provider base url for anthropic models", () => {
+  const map = toProviderModelMap(
+    [{ id: "claude-sonnet-5", name: "Claude Sonnet 5", contextLength: 1_000_000 }],
+    "https://proxy.example.com/v1",
+  )
+
+  assert.equal(map["claude-sonnet-5"].provider?.api, "https://proxy.example.com/v1")
 })
 
 test("falls back to zero cost for unknown models", () => {

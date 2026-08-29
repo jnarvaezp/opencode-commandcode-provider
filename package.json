@@ -1,6 +1,6 @@
 {
   "name": "@gururea/opencode-commandcode-provider",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "OpenCode plugin that adds the Command Code (commandcode.ai) provider and its authentication to the interface.",
   "type": "module",
   "main": "./dist/index.js",
@@ -13,11 +13,12 @@
   },
   "files": [
     "dist",
+    "command",
     "README.md",
     "LICENSE"
   ],
   "scripts": {
-    "build": "tsup src/index.ts --format esm --dts --clean --out-dir dist",
+    "build": "tsup src/index.ts --format esm --dts --clean --out-dir dist --external @opencode-ai/plugin --external zod",
     "test": "node --import tsx --test tests/*.test.ts",
     "typecheck": "tsc --noEmit",
     "prepare": "npm run build"

@@ -6,9 +6,15 @@
  *   -> { object: "list", data: [{ id, name, context_length }] }
  */
 
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises"
+import { dirname } from "node:path"
+
 export const DEFAULT_PROVIDER_API_BASE = "https://api.commandcode.ai/provider/v1"
 export const DEFAULT_MODELS_URL = `${DEFAULT_PROVIDER_API_BASE}/models`
 export const DEFAULT_MODELS_TIMEOUT_MS = 10_000
+export const DEFAULT_MODELS_TTL_MS = 24 * 60 * 60 * 1_000
+
+const MODEL_CACHE_VERSION = 1
 
 const DEFAULT_MAX_OUTPUT_TOKENS = 65_536
 
@@ -30,6 +36,8 @@ export interface ProviderModelConfig {
   name: string
   limit: { context: number; output: number }
   cost: { input: number; output: number; cache_read: number; cache_write: number }
+  reasoning?: boolean
+  provider?: { npm?: string; api?: string }
 }
 
 export const ZERO_MODEL_COST: CommandCodeModelCost = {
@@ -128,9 +136,14 @@ export function modelCost(id: string): CommandCodeModelCost {
   return MODEL_COSTS[id] ?? ZERO_MODEL_COST
 }
 
-/** Claude models are served through the Anthropic API, not the OpenAI endpoint. */
-export function isOpenAiCompatibleModel(id: string): boolean {
-  return !id.startsWith("claude-")
+/** Claude models are served through Command Code's Anthropic-compatible endpoint. */
+export function isAnthropicModel(id: string): boolean {
+  return id.startsWith("claude-")
+}
+
+/** AI SDK package needed for a model. Claude models use the native Anthropic SDK. */
+export function modelSdkNpm(id: string): string | undefined {
+  return isAnthropicModel(id) ? "@ai-sdk/anthropic" : undefined
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -177,13 +190,13 @@ export function outputLimitForModel(id: string, contextLength: number): number {
 
 export function toProviderModelMap(
   models: readonly CommandCodeApiModel[],
+  providerBaseUrl = DEFAULT_PROVIDER_API_BASE,
 ): Record<string, ProviderModelConfig> {
   const map: Record<string, ProviderModelConfig> = {}
 
   for (const model of models) {
-    if (!isOpenAiCompatibleModel(model.id)) continue
-
     const cost = modelCost(model.id)
+    const anthropic = isAnthropicModel(model.id)
     map[model.id] = {
       name: model.name,
       limit: {
@@ -196,6 +209,9 @@ export function toProviderModelMap(
         cache_read: cost.cacheRead,
         cache_write: cost.cacheWrite,
       },
+      ...(anthropic
+        ? { reasoning: true, provider: { npm: "@ai-sdk/anthropic", api: providerBaseUrl } }
+        : {}),
     }
   }
 
@@ -276,4 +292,142 @@ export async function fetchCommandCodeModels(
   )
 
   return commandCodeModelsFromApiResponse(body)
+}
+
+export function cacheIsFresh(cachedAt: number, now: number, ttlMs: number): boolean {
+  return now - cachedAt < ttlMs
+}
+
+export function commandCodeModelsFromCache(value: unknown): CommandCodeApiModel[] {
+  if (!isRecord(value)) throw new Error("Expected model cache to be an object")
+  if (value.version !== MODEL_CACHE_VERSION) {
+    throw new Error(`Expected model cache version ${MODEL_CACHE_VERSION}`)
+  }
+  if (!Array.isArray(value.models)) throw new Error("Expected cached models to be an array")
+
+  const models = value.models.map((entry): CommandCodeApiModel => {
+    if (!isRecord(entry)) throw new Error("Expected cached model entry to be an object")
+    return {
+      id: stringField(entry, "id"),
+      name: stringField(entry, "name"),
+      contextLength: positiveNumberField(entry, "contextLength"),
+    }
+  })
+
+  if (models.length === 0) throw new Error("Expected cached models to be non-empty")
+  return models
+}
+
+export async function readCommandCodeModelsCache(
+  cachePath: string,
+): Promise<CommandCodeApiModel[]> {
+  const contents = await readFile(cachePath, "utf-8")
+  return commandCodeModelsFromCache(JSON.parse(contents))
+}
+
+export async function writeCommandCodeModelsCache(
+  cachePath: string,
+  models: readonly CommandCodeApiModel[],
+  fetchedAt: number = Date.now(),
+): Promise<void> {
+  await mkdir(dirname(cachePath), { recursive: true })
+  const temporaryPath = `${cachePath}.${process.pid}.tmp`
+
+  try {
+    await writeFile(
+      temporaryPath,
+      `${JSON.stringify({ version: MODEL_CACHE_VERSION, fetchedAt, models }, null, 2)}\n`,
+      { encoding: "utf-8", mode: 0o600 },
+    )
+    await rename(temporaryPath, cachePath)
+  } finally {
+    try {
+      await rm(temporaryPath, { force: true })
+    } catch {
+      // Best-effort cleanup must not hide the original cache write error.
+    }
+  }
+}
+
+export interface LoadCommandCodeModelsOptions {
+  url?: string
+  cachePath: string
+  fetchImpl?: typeof fetch
+  signal?: AbortSignal
+  timeoutMs?: number
+  ttlMs?: number
+  fallbackModels?: readonly CommandCodeApiModel[]
+  now?: () => number
+}
+
+export interface CommandCodeModelsLoadResult {
+  models: readonly CommandCodeApiModel[]
+  source: "live" | "cache" | "fallback"
+  warning?: string
+  fetchedAt?: number
+}
+
+/**
+ * Load the Command Code model catalog, preferring a live fetch and falling back
+ * to a cached copy, then to the supplied static fallback.
+ */
+export async function loadCommandCodeModels(
+  options: LoadCommandCodeModelsOptions,
+): Promise<CommandCodeModelsLoadResult> {
+  const cachePath = options.cachePath
+  const ttlMs = options.ttlMs ?? DEFAULT_MODELS_TTL_MS
+  const now = options.now ?? Date.now
+
+  try {
+    const models = await fetchCommandCodeModels(options)
+    const fetchedAt = now()
+
+    try {
+      await writeCommandCodeModelsCache(cachePath, models, fetchedAt)
+      return { models, source: "live", fetchedAt }
+    } catch (error) {
+      return {
+        models,
+        source: "live",
+        fetchedAt,
+        warning: `Loaded the live Command Code model catalog but could not write the cache at ${cachePath}: ${errorMessage(error)}`,
+      }
+    }
+  } catch (liveError) {
+    if (options.signal?.aborted) throw liveError
+
+    try {
+      const cachedAt = await cachedTimestamp(cachePath)
+      const models = await readCommandCodeModelsCache(cachePath)
+      const stale = cachedAt !== null && !cacheIsFresh(cachedAt, now(), ttlMs)
+      return {
+        models,
+        source: "cache",
+        fetchedAt: cachedAt ?? undefined,
+        warning: stale
+          ? `Could not refresh the Command Code model catalog (${errorMessage(liveError)}). Using a stale cached catalog from ${cachePath}.`
+          : `Could not refresh the Command Code model catalog (${errorMessage(liveError)}). Using the cached catalog from ${cachePath}.`,
+      }
+    } catch (cacheError) {
+      const fallback = options.fallbackModels ?? []
+      return {
+        models: fallback,
+        source: "fallback",
+        warning: `Could not refresh the Command Code model catalog (${errorMessage(liveError)}) and no valid cached catalog is available at ${cachePath} (${errorMessage(cacheError)}). Using the built-in fallback catalog.`,
+      }
+    }
+  }
+}
+
+async function cachedTimestamp(cachePath: string): Promise<number | null> {
+  try {
+    const contents = await readFile(cachePath, "utf-8")
+    const parsed: unknown = JSON.parse(contents)
+    if (!isRecord(parsed)) return null
+    return typeof parsed.fetchedAt === "number" && Number.isFinite(parsed.fetchedAt)
+      ? parsed.fetchedAt
+      : null
+  } catch {
+    return null
+  }
 }

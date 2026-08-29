@@ -10,25 +10,38 @@
  */
 
 import type { Plugin, Config } from "@opencode-ai/plugin"
+import { homedir } from "node:os"
+import { join } from "node:path"
 
 import { createAuthHook } from "./auth.ts"
+import { createQuotaTool } from "./quota-tool.ts"
+import { createStatusTool } from "./status-tool.ts"
 import {
+  DEFAULT_MODELS_TIMEOUT_MS,
   DEFAULT_PROVIDER_API_BASE,
-  fetchCommandCodeModels,
+  loadCommandCodeModels,
   toProviderModelMap,
   type CommandCodeApiModel,
   type ProviderModelConfig,
 } from "./models.ts"
 
 const PROVIDER_ID = "commandcode"
+const PLUGIN_VERSION = "0.2.0"
 
 /**
  * Static fallback catalog so the provider still appears when the models
- * endpoint is unreachable (offline start). Claude models are excluded because
- * they use the Anthropic API, which is out of the OpenAI-compatible scope.
+ * endpoint is unreachable (offline start). Claude models are included and are
+ * routed to the Anthropic-compatible endpoint at runtime.
  * Snapshot taken from https://api.commandcode.ai/provider/v1/models.
  */
 const FALLBACK_MODELS: readonly CommandCodeApiModel[] = [
+  { id: "claude-sonnet-5", name: "Claude Sonnet 5", contextLength: 1_000_000 },
+  { id: "claude-sonnet-4-6", name: "Claude Sonnet 4.6", contextLength: 1_000_000 },
+  { id: "claude-fable-5", name: "Claude Fable 5", contextLength: 1_000_000 },
+  { id: "claude-opus-5", name: "Claude Opus 5", contextLength: 1_000_000 },
+  { id: "claude-opus-4-8", name: "Claude Opus 4.8", contextLength: 1_000_000 },
+  { id: "claude-opus-4-7", name: "Claude Opus 4.7", contextLength: 1_000_000 },
+  { id: "claude-haiku-4-5-20251001", name: "Claude Haiku 4.5", contextLength: 200_000 },
   { id: "gpt-5.6-sol", name: "GPT-5.6 Sol", contextLength: 1_050_000 },
   { id: "gpt-5.6-terra", name: "GPT-5.6 Terra", contextLength: 1_050_000 },
   { id: "gpt-5.6-luna", name: "GPT-5.6 Luna", contextLength: 1_050_000 },
@@ -93,37 +106,75 @@ function zeroDataRetentionHeaders(): Record<string, string> | undefined {
   return undefined
 }
 
-async function loadProviderModels(
-  modelsUrl: string,
-  log: (message: string) => void,
-): Promise<Record<string, ProviderModelConfig>> {
-  try {
-    const models = await fetchCommandCodeModels({ url: modelsUrl })
-    return toProviderModelMap(models)
-  } catch (error) {
-    const fallback = toProviderModelMap(FALLBACK_MODELS)
-    const message =
-      error instanceof Error ? error.message : String(error)
-    log(`Could not fetch the Command Code model catalog (${message}). Using the built-in fallback catalog.`)
-    return fallback
-  }
-}
-
 function providerBaseUrl(): string {
   const configured = process.env.COMMANDCODE_API_BASE
   if (configured && configured.length > 0) return configured
   return DEFAULT_PROVIDER_API_BASE
 }
 
+function modelsCachePath(): string {
+  const configured = process.env.COMMANDCODE_MODELS_CACHE
+  if (configured && configured.length > 0) return configured
+  return join(homedir(), ".cache", "opencode", "commandcode-models.json")
+}
+
+async function loadProviderModels(
+  modelsUrl: string,
+  cachePath: string,
+  providerBaseUrl: string,
+  logWarn: (message: string) => void,
+  logInfo: (message: string) => void,
+): Promise<{
+  modelMap: Record<string, ProviderModelConfig>
+  modelsInfo: { source: "live" | "cache" | "fallback"; modelCount: number; fetchedAt?: number }
+}> {
+  const result = await loadCommandCodeModels({
+    url: modelsUrl,
+    cachePath,
+    fallbackModels: FALLBACK_MODELS,
+    timeoutMs: getModelsTimeoutMs(),
+  })
+
+  if (result.warning) logWarn(result.warning)
+  else logInfo(`Loaded ${result.models.length} Command Code models from ${result.source}`)
+
+  return {
+    modelMap: toProviderModelMap(result.models, providerBaseUrl),
+    modelsInfo: {
+      source: result.source,
+      modelCount: result.models.length,
+      fetchedAt: result.fetchedAt,
+    },
+  }
+}
+
+function getModelsTimeoutMs(): number {
+  const raw = process.env.COMMANDCODE_MODELS_TIMEOUT_MS
+  if (!raw) return DEFAULT_MODELS_TIMEOUT_MS
+  const parsed = Number(raw)
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_MODELS_TIMEOUT_MS
+}
+
 export const CommandCodePlugin: Plugin = async ({ client }) => {
   const apiBase = providerBaseUrl()
   const modelsUrl = process.env.COMMANDCODE_MODELS_URL ?? `${apiBase}/models`
+  const cachePath = modelsCachePath()
 
-  const models = await loadProviderModels(modelsUrl, (message) => {
-    client.app
-      .log({ body: { service: "opencode-commandcode", level: "warn", message } })
-      .catch(() => {})
-  })
+  const { modelMap: models, modelsInfo } = await loadProviderModels(
+    modelsUrl,
+    cachePath,
+    apiBase,
+    (message) => {
+      client.app
+        .log({ body: { service: "opencode-commandcode", level: "warn", message } })
+        .catch(() => {})
+    },
+    (message) => {
+      client.app
+        .log({ body: { service: "opencode-commandcode", level: "info", message } })
+        .catch(() => {})
+    },
+  )
 
   return {
     config: async (cfg: Config) => {
@@ -136,10 +187,28 @@ export const CommandCodePlugin: Plugin = async ({ client }) => {
           baseURL: apiBase,
           ...(zeroDataRetentionHeaders() ? { headers: zeroDataRetentionHeaders() } : {}),
         },
-        models,
+        models: models as never,
       }
+      client.app
+        .log({
+          body: {
+            service: "opencode-commandcode",
+            level: "info",
+            message: `Registered Command Code provider with ${Object.keys(models).length} models (source: ${modelsInfo.source})`,
+          },
+        })
+        .catch(() => {})
     },
     auth: createAuthHook(),
+    tool: {
+      ...createQuotaTool({ apiBase, extraHeaders: zeroDataRetentionHeaders(), client }),
+      ...createStatusTool({
+        apiBase,
+        zdr: zeroDataRetentionHeaders() !== undefined,
+        version: PLUGIN_VERSION,
+        modelsInfo,
+      }),
+    },
   }
 }
 
