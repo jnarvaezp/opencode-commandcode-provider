@@ -15,21 +15,15 @@ import { join } from "node:path"
 
 import { createAuthHook } from "./auth.ts"
 import { FALLBACK_MODELS } from "./catalog.ts"
-import { cliPath } from "./cli-path.ts"
-import { installCommandFiles } from "./commands.ts"
-import { createQuotaTool } from "./quota-tool.ts"
-import { createStatusTool } from "./status-tool.ts"
 import {
   DEFAULT_MODELS_TIMEOUT_MS,
   DEFAULT_PROVIDER_API_BASE,
   loadCommandCodeModels,
   toProviderModelMap,
-  type CommandCodeApiModel,
   type ProviderModelConfig,
 } from "./models.ts"
 
 const PROVIDER_ID = "commandcode"
-const PLUGIN_VERSION = "0.3.0"
 
 function zeroDataRetentionHeaders(): Record<string, string> | undefined {
   if (process.env.CMD_ZDR === "1" || process.env.COMMANDCODE_ZDR === "1") {
@@ -50,65 +44,59 @@ function modelsCachePath(): string {
   return join(homedir(), ".cache", "opencode", "commandcode-models.json")
 }
 
-async function loadProviderModels(
-  modelsUrl: string,
-  cachePath: string,
-  providerBaseUrl: string,
-  logWarn: (message: string) => void,
-  logInfo: (message: string) => void,
-): Promise<{
-  modelMap: Record<string, ProviderModelConfig>
-  modelsInfo: { source: "live" | "cache" | "fallback"; modelCount: number; fetchedAt?: number }
-}> {
-  const result = await loadCommandCodeModels({
-    url: modelsUrl,
-    cachePath,
-    fallbackModels: FALLBACK_MODELS,
-    timeoutMs: getModelsTimeoutMs(),
-  })
-
-  if (result.warning) logWarn(result.warning)
-  else logInfo(`Loaded ${result.models.length} Command Code models from ${result.source}`)
-
-  return {
-    modelMap: toProviderModelMap(result.models, providerBaseUrl),
-    modelsInfo: {
-      source: result.source,
-      modelCount: result.models.length,
-      fetchedAt: result.fetchedAt,
-    },
-  }
-}
-
-function getModelsTimeoutMs(): number {
+function modelsTimeoutMs(): number {
   const raw = process.env.COMMANDCODE_MODELS_TIMEOUT_MS
   if (!raw) return DEFAULT_MODELS_TIMEOUT_MS
   const parsed = Number(raw)
   return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_MODELS_TIMEOUT_MS
 }
 
-export const CommandCodePlugin: Plugin = async ({ client, directory }) => {
+export const CommandCodePlugin: Plugin = async ({ client }) => {
   const apiBase = providerBaseUrl()
   const modelsUrl = process.env.COMMANDCODE_MODELS_URL ?? `${apiBase}/models`
   const cachePath = modelsCachePath()
 
-  installCommandFiles(directory, cliPath()).catch(() => {})
+  let models: Record<string, ProviderModelConfig> = {}
 
-  const { modelMap: models, modelsInfo } = await loadProviderModels(
-    modelsUrl,
-    cachePath,
-    apiBase,
-    (message) => {
+  try {
+    const result = await loadCommandCodeModels({
+      url: modelsUrl,
+      cachePath,
+      fallbackModels: FALLBACK_MODELS,
+      timeoutMs: modelsTimeoutMs(),
+    })
+
+    if (result.warning) {
       client.app
-        .log({ body: { service: "opencode-commandcode", level: "warn", message } })
+        .log({
+          body: { service: "opencode-commandcode", level: "warn", message: result.warning },
+        })
         .catch(() => {})
-    },
-    (message) => {
+    } else {
       client.app
-        .log({ body: { service: "opencode-commandcode", level: "info", message } })
+        .log({
+          body: {
+            service: "opencode-commandcode",
+            level: "info",
+            message: `Loaded ${result.models.length} Command Code models from ${result.source}`,
+          },
+        })
         .catch(() => {})
-    },
-  )
+    }
+
+    models = toProviderModelMap(result.models, apiBase)
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    client.app
+      .log({
+        body: {
+          service: "opencode-commandcode",
+          level: "error",
+          message: `Failed to load Command Code models (${message})`,
+        },
+      })
+      .catch(() => {})
+  }
 
   return {
     config: async (cfg: Config) => {
@@ -123,38 +111,8 @@ export const CommandCodePlugin: Plugin = async ({ client, directory }) => {
         },
         models: models as never,
       }
-
-      cfg.command ??= {}
-      cfg.command["commandcode-quota"] = {
-        description: "Show Command Code account usage and quota (credits, plan, usage)",
-        template:
-          "Use the commandcode_quota tool to fetch and report the user's Command Code account usage and quota. Summarize credits remaining and used, the plan, billing-period usage (cost, requests, tokens), and the 5-hour and weekly usage windows.",
-      }
-      cfg.command["commandcode-status"] = {
-        description: "Show Command Code plugin diagnostics (catalog source, model count, endpoint)",
-        template:
-          "Use the commandcode_status tool to fetch and report the Command Code plugin diagnostics: catalog source (live/cache/fallback), model count, last fetch time, API endpoint, zero-data-retention setting, and plugin version.",
-      }
-      client.app
-        .log({
-          body: {
-            service: "opencode-commandcode",
-            level: "info",
-            message: `Registered Command Code provider with ${Object.keys(models).length} models (source: ${modelsInfo.source})`,
-          },
-        })
-        .catch(() => {})
     },
     auth: createAuthHook(),
-    tool: {
-      ...createQuotaTool({ apiBase, extraHeaders: zeroDataRetentionHeaders(), client }),
-      ...createStatusTool({
-        apiBase,
-        zdr: zeroDataRetentionHeaders() !== undefined,
-        version: PLUGIN_VERSION,
-        modelsInfo,
-      }),
-    },
   }
 }
 
