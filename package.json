@@ -1,5 +1,5 @@
 {
-  "name": "opencode-commandcode",
+  "name": "@gururea/opencode-commandcode-provider",
   "version": "0.1.0",
   "description": "OpenCode plugin that adds the Command Code (commandcode.ai) provider and its authentication to the interface.",
   "type": "module",
@@ -19,7 +19,8 @@
   "scripts": {
     "build": "tsup src/index.ts --format esm --dts --clean --out-dir dist",
     "test": "node --import tsx --test tests/*.test.ts",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "prepare": "npm run build"
   },
   "keywords": [
     "opencode",
@@ -29,9 +30,13 @@
     "provider"
   ],
   "license": "MIT",
+  "author": "Jonathan Narvaez <jonathan@narvaez.com.co>",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/patlux/opencode-commandcode.git"
+    "url": "git+https://github.com/jnarvaezp/opencode-commandcode-provider.git"
+  },
+  "publishConfig": {
+    "access": "public"
   },
   "devDependencies": {
     "@opencode-ai/plugin": "latest",
