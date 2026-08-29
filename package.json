@@ -1,6 +1,6 @@
 {
   "name": "@gururea/opencode-commandcode-provider",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "OpenCode plugin that adds the Command Code (commandcode.ai) provider and its authentication to the interface.",
   "type": "module",
   "main": "./dist/index.js",

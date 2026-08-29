@@ -14,6 +14,7 @@ import { homedir } from "node:os"
 import { join } from "node:path"
 
 import { createAuthHook } from "./auth.ts"
+import { installCommandFiles } from "./commands.ts"
 import { createQuotaTool } from "./quota-tool.ts"
 import { createStatusTool } from "./status-tool.ts"
 import {
@@ -155,10 +156,12 @@ function getModelsTimeoutMs(): number {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_MODELS_TIMEOUT_MS
 }
 
-export const CommandCodePlugin: Plugin = async ({ client }) => {
+export const CommandCodePlugin: Plugin = async ({ client, directory }) => {
   const apiBase = providerBaseUrl()
   const modelsUrl = process.env.COMMANDCODE_MODELS_URL ?? `${apiBase}/models`
   const cachePath = modelsCachePath()
+
+  installCommandFiles(directory).catch(() => {})
 
   const { modelMap: models, modelsInfo } = await loadProviderModels(
     modelsUrl,
@@ -188,6 +191,18 @@ export const CommandCodePlugin: Plugin = async ({ client }) => {
           ...(zeroDataRetentionHeaders() ? { headers: zeroDataRetentionHeaders() } : {}),
         },
         models: models as never,
+      }
+
+      cfg.command ??= {}
+      cfg.command["commandcode-quota"] = {
+        description: "Show Command Code account usage and quota (credits, plan, usage)",
+        template:
+          "Use the commandcode_quota tool to fetch and report the user's Command Code account usage and quota. Summarize credits remaining and used, the plan, billing-period usage (cost, requests, tokens), and the 5-hour and weekly usage windows.",
+      }
+      cfg.command["commandcode-status"] = {
+        description: "Show Command Code plugin diagnostics (catalog source, model count, endpoint)",
+        template:
+          "Use the commandcode_status tool to fetch and report the Command Code plugin diagnostics: catalog source (live/cache/fallback), model count, last fetch time, API endpoint, zero-data-retention setting, and plugin version.",
       }
       client.app
         .log({
